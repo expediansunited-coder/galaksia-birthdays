@@ -23,7 +23,7 @@ from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps, ImageChops
 
 try:
     from pillow_heif import register_heif_opener, read_heif
@@ -41,6 +41,8 @@ except ImportError:
 # ============================================================
 # CONFIG
 # ============================================================
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 CREDENTIALS_FILE = "credentials.json"
 
@@ -104,20 +106,11 @@ COACH_PHOTO_PRIORITY = [
 ]
 
 FONT_FIRST_CANDIDATES = [
-    "Etna.ttf",
-    "_etna.ttf",
-    "horta.otf",
-    "DejaVuSansCondensed-Bold.ttf",
-    "DejaVuSans-Bold.ttf",
+    os.path.join(SCRIPT_DIR, "_etna.ttf"),
 ]
 
 FONT_LAST_CANDIDATES = [
-    "signature.ttf",
-    "Signature.ttf",
-    "GreatVibes-Regular.ttf",
-    "Allura-Regular.ttf",
-    "horta.otf",
-    "DejaVuSans.ttf",
+    os.path.join(SCRIPT_DIR, "signature.ttf"),
 ]
 
 WHITE = (255, 255, 255, 255)
@@ -498,6 +491,59 @@ def fade_bottom(img, fade_frac=0.28):
     img.putalpha(alpha)
     return img
 
+def green_bottom_blend(img, fade_frac=0.38, max_green=55, max_alpha_drop=55):
+    img = img.convert("RGBA")
+    w, h = img.size
+
+    blend_h = int(h * fade_frac)
+    if blend_h <= 0:
+        return img
+
+    start_y = h - blend_h
+    px = img.load()
+
+    for y in range(start_y, h):
+        t = (y - start_y) / max(1, blend_h - 1)
+
+        green_add = int(max_green * t)
+        alpha_drop = int(max_alpha_drop * t)
+
+        for x in range(w):
+            r, g, b, a = px[x, y]
+
+            if a <= 0:
+                continue
+
+            g = min(255, g + green_add)
+            a = max(0, a - alpha_drop)
+
+            px[x, y] = (r, g, b, a)
+
+    return img
+
+
+def add_player_shadow(img, offset_x=28, offset_y=10, blur_radius=22, opacity=130):
+    img = img.convert("RGBA")
+
+    alpha = img.split()[3]
+
+    shadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    shadow_alpha = alpha.filter(ImageFilter.GaussianBlur(blur_radius))
+    shadow_alpha = shadow_alpha.point(lambda p: int(p * (opacity / 255)))
+    shadow.putalpha(shadow_alpha)
+
+    pad = blur_radius * 2 + max(abs(offset_x), abs(offset_y))
+
+    out = Image.new(
+        "RGBA",
+        (img.width + pad * 2, img.height + pad * 2),
+        (0, 0, 0, 0),
+    )
+
+    out.alpha_composite(shadow, (pad + offset_x, pad + offset_y))
+    out.alpha_composite(img, (pad, pad))
+
+    return crop_to_content(out)
 
 def find_player_folder_id(player_folders, player_name):
     target = _norm(player_name)
@@ -554,9 +600,24 @@ def load_player_photo(drive, player_name, coach_priority=False):
     img = crop_to_content(img)
 
     w, h = img.size
-    img = img.crop((0, 0, w, int(h * 0.82)))
+    img = img.crop((0, 0, w, int(h * 0.50)))
     img = crop_to_content(img)
-    img = fade_bottom(img, fade_frac=0.20)
+    img = fade_bottom(img, fade_frac=0.12)
+
+    img = add_player_shadow(
+        img,
+        offset_x=28,
+        offset_y=10,
+        blur_radius=22,
+        opacity=130,
+    )
+
+    img = green_bottom_blend(
+        img,
+        fade_frac=0.38,
+        max_green=55,
+        max_alpha_drop=55,
+    )
 
     return img
 
@@ -638,21 +699,47 @@ def paste_flag(canvas, flag):
 
     flag = flag.copy().convert("RGBA")
 
-    target_w = int(W * 0.48)
+    target_w = int(W * 0.50)
     scale = target_w / flag.width
+
     flag = flag.resize(
-        (target_w, max(1, int(flag.height * scale))),
+        (
+            target_w,
+            max(1, int(flag.height * scale)),
+        ),
         Image.LANCZOS,
     )
 
-    flag = flag.rotate(-8, expand=True, resample=Image.BICUBIC)
+    flag = flag.rotate(-7, expand=True, resample=Image.BICUBIC)
 
-    alpha = flag.split()[3]
-    alpha = alpha.point(lambda p: int(p * 0.92))
-    flag.putalpha(alpha)
+    w, h = flag.size
 
-    x = int(W * 0.02)
-    y = int(H * 0.205)
+    mask = Image.new("L", (w, h), 0)
+    d = ImageDraw.Draw(mask)
+
+    poly = [
+        (int(w * 0.02), int(h * 0.30)),
+        (int(w * 0.18), int(h * 0.14)),
+        (int(w * 0.48), int(h * 0.08)),
+        (int(w * 0.78), int(h * 0.12)),
+        (int(w * 0.98), int(h * 0.27)),
+        (int(w * 0.92), int(h * 0.50)),
+        (int(w * 0.98), int(h * 0.70)),
+        (int(w * 0.70), int(h * 0.78)),
+        (int(w * 0.40), int(h * 0.72)),
+        (int(w * 0.12), int(h * 0.86)),
+        (int(w * 0.00), int(h * 0.62)),
+    ]
+
+    d.polygon(poly, fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(4))
+
+    original_alpha = flag.split()[3]
+    mask = ImageChops.multiply(original_alpha, mask)
+    flag.putalpha(mask)
+
+    x = int(W * 0.025)
+    y = int(H * 0.165)
 
     canvas.alpha_composite(flag, (x, y))
 
@@ -662,7 +749,7 @@ def paste_player(canvas, photo):
 
     ph = photo.copy().convert("RGBA")
 
-    target_h = int(H * 0.67)
+    target_h = int(H * 0.80)
     scale = target_h / ph.height
 
     ph = ph.resize(
@@ -673,8 +760,8 @@ def paste_player(canvas, photo):
         Image.LANCZOS,
     )
 
-    x = int(W * 0.06)
-    y = H - ph.height - int(H * 0.015)
+    x = int(W * 0.035)
+    y = H - ph.height + int(H * 0.020)
 
     canvas.alpha_composite(ph, (x, y))
 
@@ -685,7 +772,6 @@ def build_birthday_image(background, photo, flag, player_name, out_path):
     W, H = canvas.size
 
     paste_flag(canvas, flag)
-    paste_player(canvas, photo)
 
     draw = ImageDraw.Draw(canvas)
 
@@ -694,13 +780,19 @@ def build_birthday_image(background, photo, flag, player_name, out_path):
     first_text = first_name.upper()
     last_text = last_name
 
+    first_left = int(W * 0.405)
+    first_right = int(W * 0.965)
+
+    last_left = int(W * 0.465)
+    last_right = int(W * 0.965)
+
     first_font = fit_font_width(
         draw,
         first_text,
         FONT_FIRST_CANDIDATES,
-        max_w=int(W * 0.45),
-        start_size=int(H * 0.085),
-        min_size=28,
+        max_w=first_right - first_left,
+        start_size=int(H * 0.088),
+        min_size=42,
         stroke_width=3,
     )
 
@@ -708,14 +800,23 @@ def build_birthday_image(background, photo, flag, player_name, out_path):
         draw,
         last_text,
         FONT_LAST_CANDIDATES,
-        max_w=int(W * 0.38),
-        start_size=int(H * 0.060),
-        min_size=20,
+        max_w=last_right - last_left,
+        start_size=int(H * 0.082),
+        min_size=30,
         stroke_width=1,
     )
 
-    first_x = int(W * 0.535)
-    first_y = int(H * 0.195)
+    first_y = int(H * 0.165)
+
+    first_bbox = draw.textbbox(
+        (0, 0),
+        first_text,
+        font=first_font,
+        stroke_width=3,
+    )
+
+    first_w = first_bbox[2] - first_bbox[0]
+    first_x = first_right - first_w - first_bbox[0]
 
     draw_text_shadow(
         draw,
@@ -729,19 +830,38 @@ def build_birthday_image(background, photo, flag, player_name, out_path):
     )
 
     if last_text:
-        last_x = int(W * 0.605)
-        last_y = int(H * 0.305)
+        last_bbox = draw.textbbox(
+            (0, 0),
+            last_text,
+            font=last_font,
+            stroke_width=1,
+        )
+
+        last_w = last_bbox[2] - last_bbox[0]
+        last_x = last_right - last_w - last_bbox[0]
+
+        first_drawn_bbox = draw.textbbox(
+            (first_x, first_y),
+            first_text,
+            font=first_font,
+            anchor="la",
+            stroke_width=3,
+        )
+
+        last_y = first_drawn_bbox[3] - int(H * 0.005)
 
         draw_text_shadow(
             draw,
             (last_x, last_y),
             last_text,
             last_font,
-            fill=(220, 220, 220, 230),
+            fill=(225, 225, 225, 235),
             anchor="la",
             stroke_width=1,
-            stroke_fill=(0, 0, 0, 180),
+            stroke_fill=(0, 0, 0, 170),
         )
+
+    paste_player(canvas, photo)
 
     canvas.convert("RGB").save(out_path, "PNG", quality=95)
 
@@ -1036,6 +1156,8 @@ def generate_birthdays():
         BACKGROUND_FILE_STEM,
     )
 
+    background = background.resize((STORY_W, STORY_H), Image.LANCZOS)
+
     manifest = []
 
     for person in birthdays:
@@ -1056,26 +1178,25 @@ def generate_birthdays():
             )
 
             safe_name = safe_filename(name)
-            out_path = os.path.join(OUTPUT_DIR, f"birthday_{dest}_{safe_name}.png")
+            story_path = os.path.join(
+                OUTPUT_DIR,
+                f"birthday_{dest}_{safe_name}_story.png"
+            )
 
             build_birthday_image(
                 background=background,
                 photo=photo,
                 flag=flag,
                 player_name=name,
-                out_path=out_path,
+                out_path=story_path,
             )
-
-            story_path = make_story_version(out_path)
 
             manifest.append({
                 "name": name,
                 "dest": dest,
-                "path": out_path,
                 "story_path": story_path,
             })
 
-            print(f"  saved {dest}: {out_path}")
             print(f"  saved story {dest}: {story_path}")
 
     with open(MANIFEST_FILE, "w", encoding="utf-8") as f:
@@ -1111,7 +1232,7 @@ def post_birthdays():
         print(f"Posting birthday story for {name} to {dest}")
         post_story_to_meta_for_dest(dest, story_url)
 
-        for p in (item.get("path"), item.get("story_path")):
+        for p in (item.get("story_path"),):
             if p and os.path.exists(p):
                 try:
                     os.remove(p)
